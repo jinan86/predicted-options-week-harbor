@@ -1,106 +1,128 @@
 #!/usr/bin/env python3
-"""Sandbox entrypoint for Harbor Options Drift (predicted.gg options race).
+"""Sandbox entrypoint for the Harbor Options Drift entry.
 
-Copies the committed PREDICTED.json from the repository root to
-/output/PREDICTED.json after validating its structure. The output is a
-canonical, deterministic re-serialization (sorted keys, fixed separators,
-trailing newline) so repeated runs are byte-identical. The write is atomic
-(temp file in the same directory + os.replace) and the result is chmod 644.
+Copies the committed PREDICTED.json (next to this file) to
+/output/PREDICTED.json after validating its shape. The output is
+deterministic (sorted keys, 2-space indent, trailing newline) and
+written atomically with mode 644.
 
-Stdlib only. No network, no secrets.
+Stdlib only, fully offline, no secrets. The OUTPUT_DIR environment
+variable overrides the default /output directory (used for local
+testing where /output cannot be created).
 """
 
 import json
 import os
-import stat
+import re
 import sys
 import tempfile
+from pathlib import Path
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-SOURCE = os.path.join(HERE, "PREDICTED.json")
-OUTPUT_DIR = "/output"
-OUTPUT = os.path.join(OUTPUT_DIR, "PREDICTED.json")
+CLIENT_ORDER_ID_RE = re.compile(r"^mf1:[a-z2-7]{40}$")
+MAX_INPUT_BYTES = 1024 * 1024
 
 
 def fail(message):
-    print("error: " + message, file=sys.stderr)
+    print(f"error: {message}", file=sys.stderr)
     return 1
 
 
-def validate(data):
-    """Return an error string, or None when the payload is well-formed."""
-    if not isinstance(data, dict):
-        return "PREDICTED.json must contain a JSON object"
+def validate_payload(payload):
+    """Raise ValueError with a clear message if the payload is invalid."""
+    if not isinstance(payload, dict):
+        raise ValueError("PREDICTED.json must be a JSON object")
 
-    handle = data.get("handle")
+    handle = payload.get("handle")
     if not isinstance(handle, str) or not handle.strip():
-        return "handle must be a non-empty string"
+        raise ValueError("handle must be a non-empty string")
 
-    order = data.get("order")
+    order = payload.get("order")
     if not isinstance(order, dict):
-        return "order must be an object"
-    for field in ("id", "client_order_id", "symbol"):
-        value = order.get(field)
-        if not isinstance(value, str) or not value.strip():
-            return "order.%s must be a non-empty string" % field
-    if not str(order["client_order_id"]).startswith("mf1:"):
-        return "order.client_order_id must start with 'mf1:'"
+        raise ValueError("order must be a JSON object")
 
-    receipt = data.get("receipt")
+    client_order_id = order.get("client_order_id")
+    if not isinstance(client_order_id, str) or not CLIENT_ORDER_ID_RE.match(
+        client_order_id
+    ):
+        raise ValueError(
+            "order.client_order_id must match mf1:<40 base32 lowercase chars>"
+        )
+
+    receipt = payload.get("receipt")
     if not isinstance(receipt, dict):
-        return "receipt must be an object"
-    version = receipt.get("version")
-    # bool is a subclass of int; reject it explicitly.
-    if not isinstance(version, int) or isinstance(version, bool):
-        return "receipt.version must be an integer"
+        raise ValueError("receipt must be a JSON object")
 
-    return None
+    version = receipt.get("version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ValueError("receipt.version must be an integer")
 
 
 def main():
+    source = Path(__file__).resolve().parent / "PREDICTED.json"
+    output_dir = Path(os.environ.get("OUTPUT_DIR") or "/output")
+    destination = output_dir / "PREDICTED.json"
+
     try:
-        with open(SOURCE, "rb") as fh:
-            raw = fh.read()
+        size = source.stat().st_size
     except OSError as exc:
-        return fail("cannot read %s: %s" % (SOURCE, exc))
+        return fail(f"cannot read {source}: {exc}")
+    if size > MAX_INPUT_BYTES:
+        return fail(
+            f"PREDICTED.json is {size} bytes, over the {MAX_INPUT_BYTES}-byte limit"
+        )
 
     try:
-        data = json.loads(raw.decode("utf-8"))
+        raw = source.read_bytes()
+    except OSError as exc:
+        return fail(f"cannot read {source}: {exc}")
+    if len(raw) > MAX_INPUT_BYTES:
+        return fail(
+            f"PREDICTED.json is {len(raw)} bytes, over the "
+            f"{MAX_INPUT_BYTES}-byte limit"
+        )
+
+    try:
+        payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return fail("PREDICTED.json is not valid JSON: %s" % exc)
+        return fail(f"PREDICTED.json is not valid UTF-8 JSON: {exc}")
 
-    problem = validate(data)
-    if problem:
-        return fail(problem)
+    try:
+        validate_payload(payload)
+    except ValueError as exc:
+        return fail(str(exc))
 
-    canonical = (
-        json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        + "\n"
+    rendered = (
+        json.dumps(payload, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
     ).encode("utf-8")
 
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=OUTPUT_DIR, prefix=".predicted-", suffix=".tmp")
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(canonical)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp_path, 0o644)
-        os.replace(tmp_path, OUTPUT)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+        output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return fail(f"cannot create output directory {output_dir}: {exc}")
 
-    # Re-assert mode in case the filesystem masked it during replace.
-    os.chmod(OUTPUT, 0o644)
-    mode = stat.S_IMODE(os.stat(OUTPUT).st_mode)
-    print(
-        "wrote %s (%d bytes, mode %04o, handle=%s)"
-        % (OUTPUT, len(canonical), mode, data["handle"])
-    )
+    tmp_path = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(output_dir), prefix=".PREDICTED.", suffix=".tmp"
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "wb") as handle_file:
+            handle_file.write(rendered)
+            handle_file.flush()
+            os.fsync(handle_file.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, destination)
+        tmp_path = None
+        os.chmod(destination, 0o644)
+    except OSError as exc:
+        return fail(f"cannot write {destination}: {exc}")
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
     return 0
 
 
